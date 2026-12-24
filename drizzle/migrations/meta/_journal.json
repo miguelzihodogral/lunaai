@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1798070567168,
+      "tag": "0000_luai_plans_access_and_audit",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798071043211,
+      "tag": "0001_luai_atomic_delivery_and_admin_extension",
+      "breakpoints": true
+    }
+  ]
+}

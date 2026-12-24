@@ -1,0 +1,32 @@
+import { createServerFn } from '@tanstack/react-start';
+import { requireSupabaseAuth } from '@/integrations/supabase/auth-middleware';
+import { z } from 'zod';
+
+export const managementData = createServerFn({method:'GET'}).middleware([requireSupabaseAuth]).handler(async ({context})=>{
+  const {assertAdmin}=await import('./admin-management.server'); await assertAdmin(context.supabase,context.userId);
+  const {supabaseAdmin}=await import('@/integrations/supabase/client.server');
+  const [plans,payments,audit,restrictions]=await Promise.all([
+    supabaseAdmin.from('plans').select('*').order('created_at'),
+    supabaseAdmin.from('payments').select('id,user_id,price_cents,status,fulfillment_status,created_at,confirmed_at,plan_snapshot').order('created_at',{ascending:false}).limit(100),
+    supabaseAdmin.from('admin_audit_logs').select('id,actor_id,target_id,action,result,created_at').order('created_at',{ascending:false}).limit(100),
+    supabaseAdmin.from('account_restrictions').select('user_id,blocked,reason'),
+  ]);
+  if(plans.error||payments.error||audit.error||restrictions.error) throw new Error('Não foi possível consultar a administração.');
+  return {plans:plans.data??[],payments:payments.data??[],audit:audit.data??[],restrictions:restrictions.data??[],webhookUrl:`${process.env['SITE_URL'] ?? 'https://warm-fuzz-hug.lovable.app'}/api/public/zynpay-webhook`,paymentsConfigured:!!process.env['ZYNPAY_API_KEY']&&!!process.env['ZYNPAY_WEBHOOK_SECRET']};
+});
+export const savePlan = createServerFn({method:'POST'}).middleware([requireSupabaseAuth])
+.inputValidator((raw:unknown)=>z.object({id:z.string().uuid().optional(),slug:z.string().regex(/^[a-z0-9-]+$/).max(80),name:z.string().trim().min(1).max(80),price_cents:z.number().int().min(80),period_unit:z.enum(['week','month','year']),period_count:z.number().int().min(1).max(100),benefits:z.array(z.string().trim().min(1).max(200)).max(20),published:z.boolean(),featured:z.boolean()}).parse(raw))
+.handler(async({data,context})=>{ const {assertAdmin,writeAudit}=await import('./admin-management.server');await assertAdmin(context.supabase,context.userId);const {supabaseAdmin}=await import('@/integrations/supabase/client.server'); const {id,...values}=data; const query=id?supabaseAdmin.from('plans').update({...values,updated_at:new Date().toISOString()}).eq('id',id):supabaseAdmin.from('plans').insert(values); const {data:row,error}=await query.select('id').single();if(error)throw new Error('Não foi possível salvar o plano.');await writeAudit(context.userId,row.id,'plan.save','success');return {ok:true}; });
+export const manageAccount = createServerFn({method:'POST'}).middleware([requireSupabaseAuth])
+.inputValidator((raw:unknown)=>z.object({user_id:z.string().uuid(),action:z.enum(['block','unblock','rename','grant','revoke']),reason:z.string().trim().min(3).max(300),name:z.string().trim().min(1).max(80).optional(),plan_id:z.string().uuid().optional()}).parse(raw))
+.handler(async({data,context})=>{const {assertAdmin,writeAudit}=await import('./admin-management.server');await assertAdmin(context.supabase,context.userId);const {supabaseAdmin}=await import('@/integrations/supabase/client.server');
+ if(data.action==='block'||data.action==='revoke'){const {data:roles,error}=await supabaseAdmin.from('user_roles').select('role').eq('user_id',data.user_id).eq('role','admin');if(error)throw new Error('Não foi possível verificar os cargos.');if(roles?.length)throw new Error('Administradores não podem ser bloqueados ou revogados por esta ação.');}
+ let error;
+ if(data.action==='block'||data.action==='unblock')({error}=await supabaseAdmin.from('account_restrictions').upsert({user_id:data.user_id,blocked:data.action==='block',reason:data.reason,updated_at:new Date().toISOString()}));
+ else if(data.action==='rename'){if(!data.name)throw new Error('Informe o nome.');({error}=await supabaseAdmin.from('profiles').update({display_name:data.name}).eq('id',data.user_id));}
+ else if(data.action==='revoke')({error}=await supabaseAdmin.from('subscriptions').update({revoked_at:new Date().toISOString()}).eq('user_id',data.user_id));
+ else {if(!data.plan_id)throw new Error('Selecione o plano.');const {data:result,error:e}=await supabaseAdmin.rpc('luai_admin_extend',{_user_id:data.user_id,_plan_id:data.plan_id});error=e;if(!result&&!e)throw new Error('Não foi possível conceder acesso.');}
+ if(error){await writeAudit(context.userId,data.user_id,`account.${data.action}`,'failed');throw new Error('Não foi possível alterar a conta.');}await writeAudit(context.userId,data.user_id,`account.${data.action}`,'success',{reason:data.reason});return {ok:true};});
+
+export const createAdminAccount=createServerFn({method:'POST'}).middleware([requireSupabaseAuth]).inputValidator((raw:unknown)=>z.object({email:z.string().email().max(200),name:z.string().trim().min(1).max(80)}).parse(raw)).handler(async({data,context})=>{const {assertAdmin,writeAudit}=await import('./admin-management.server');await assertAdmin(context.supabase,context.userId);const {supabaseAdmin}=await import('@/integrations/supabase/client.server');const {data:invited,error}=await supabaseAdmin.auth.admin.inviteUserByEmail(data.email,{data:{full_name:data.name},...(process.env['SITE_URL']?{redirectTo:`${process.env['SITE_URL']}/recuperar-senha`}:{})});if(error||!invited.user)throw new Error('Não foi possível enviar o convite.');await writeAudit(context.userId,invited.user.id,'account.invite','success');return {ok:true};});
+export const startAdminRecovery=createServerFn({method:'POST'}).middleware([requireSupabaseAuth]).inputValidator((raw:unknown)=>z.object({user_id:z.string().uuid()}).parse(raw)).handler(async({data,context})=>{const {assertAdmin,writeAudit}=await import('./admin-management.server');await assertAdmin(context.supabase,context.userId);const {supabaseAdmin}=await import('@/integrations/supabase/client.server');const {data:owner,error}=await supabaseAdmin.auth.admin.getUserById(data.user_id);if(error||!owner.user?.email)throw new Error('Conta indisponível.');const site=process.env['SITE_URL'];if(!site)throw new Error('Configure SITE_URL para enviar links seguros.');const {error:sendError}=await supabaseAdmin.auth.resetPasswordForEmail(owner.user.email,{redirectTo:`${site}/recuperar-senha`});if(sendError)throw new Error('Não foi possível enviar o link.');await writeAudit(context.userId,data.user_id,'account.password_reset','success');return {ok:true};});
